@@ -14,6 +14,7 @@ a workflow step the team writes and reviews.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -26,7 +27,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from flaketriage import dataset, diagnose, llm, triage
+from flaketriage import dataset, diagnose, llm, triage, verdict
 from flaketriage.collect import API, GitHub
 from flaketriage.excerpt import excerpt
 
@@ -95,24 +96,101 @@ def code(text: str) -> str:
     return "`` " + " ".join(text.replace("`", "'").split()) + " ``"
 
 
-def as_markdown(f: dataset.Failure, d: triage.Decision) -> str:
-    verdict = {
-        "retry": "🔁 Retry is likely to pass",
-        "no_retry": "🛑 Do not retry: likely a real failure",
-        "unsure": "❔ Unsure: retry per current policy",
-    }[d.decision]
+FOOTER = "<sub>flake-triage: read-only. It does not re-run, comment or open issues.</sub>\n"
+
+
+def job_address(url: str) -> str | None:
+    """The job's address on GitHub, rebuilt from its checked parts (so nothing else can ride in a link)."""
+    parsed = parse_job_url(url)
+    return f"https://github.com/{parsed[0]}/actions/runs/{parsed[1]}/job/{parsed[2]}" if parsed else None
+
+
+def run_address(url: str) -> str | None:
+    parsed = parse_job_url(url)
+    return f"https://github.com/{parsed[0]}/actions/runs/{parsed[1]}" if parsed else None
+
+
+def rerun_command(url: str) -> str | None:
+    """What a person pastes to re-run exactly this job. ``--job`` takes the job id of the address, the one
+    the GitHub API calls ``id``; with it ``gh`` needs no run id."""
+    parsed = parse_job_url(url)
+    return f"gh run rerun --job {parsed[2]} --repo {parsed[0]}" if parsed else None
+
+
+def block(f: dataset.Failure, d: triage.Decision, h: verdict.Headline) -> str:
+    """Everything under a verdict's headline: the count behind it, the reason, the tests, the log lines and,
+    where a re-run is the advice, the command for it."""
     rows = "\n".join(f"- line {s.line}: {code(s.text[:200])}" for s in d.evidence[:6]) or "- (none)"
     tests = ", ".join(code(t) for t in d.tests[:5]) or "—"
+    link = job_address(f.url)
+    name = f"[{md_text(f.job)}]({link})" if link else md_text(f.job)
+    rerun = rerun_command(f.url) if d.decision != triage.NO_RETRY and d.rule != "dependent" else None
+    todo = f"**To re-run this job:** `{rerun}`\n\n" if rerun else ""
     return (
-        f"### {verdict}\n\n**{md_text(f.job)}** · {d.kind} · decided by {d.source}\n\n{md_text(d.reason)}\n\n"
-        f"**Failing tests:** {tests}\n\n**Evidence from the log:**\n{rows}\n\n"
-        "<sub>flake-triage: read-only. It does not re-run, comment or open issues.</sub>\n"
+        f"**{name}** · {d.kind} · decided by {verdict.decided_by(d)}\n\n{h.basis}\n\n{md_text(d.reason)}\n\n"
+        f"**Failing tests:** {tests}\n\n**Evidence from the log:**\n{rows}\n\n{todo}"
     )
+
+
+def as_markdown(f: dataset.Failure, d: triage.Decision, track: verdict.Track | None = None) -> str:
+    """One verdict as Markdown. The headline says what was measured for this kind of failure (``track``),
+    or, without a tally, only what was found."""
+    h = verdict.headline(d, track)
+    return f"### {h.md_title}\n\n{block(f, d, h)}{FOOTER}"
+
+
+def run_markdown(
+    decided: list[tuple[dataset.Failure, triage.Decision]], errors: list[dict[str, Any]], track: verdict.Track | None = None
+) -> str:
+    """The summary of a whole run: one line that counts the verdicts, then every job as one linked line
+    that opens into its evidence. Jobs to fix come first; jobs that only failed because another one did
+    are folded into a single line."""
+    fix = [(f, d) for f, d in decided if d.decision == triage.NO_RETRY]
+    retry = [(f, d) for f, d in decided if d.decision == triage.RETRY]
+    dependent = [(f, d) for f, d in decided if d.rule == "dependent"]
+    unsure = [(f, d) for f, d in decided if d.decision == triage.UNSURE and d.rule != "dependent"]
+    n = len(decided) + len(errors)
+    parts = [
+        f"{len(fix)} to fix" if fix else "",
+        f"{len(retry)} to retry" if retry else "",
+        f"{len(unsure)} unsure" if unsure else "",
+        f"{len(dependent)} only failed because another job did" if dependent else "",
+        f"{len(errors)} not triaged" if errors else "",
+    ]
+    out = [f"### {n} failed job{'s' if n != 1 else ''}: {', '.join(p for p in parts if p)}\n"]
+
+    def anchor(f: dataset.Failure) -> str:
+        link = job_address(f.url)
+        return f'<a href="{link}">{html.escape(f.job)}</a>' if link else html.escape(f.job)
+
+    for title, group in (("Fix the code", fix), ("Re-run", retry), ("Unsure", unsure)):
+        if not group:
+            continue
+        out.append(f"**{title} ({len(group)})**\n")
+        for f, d in group:
+            h = verdict.headline(d, track)
+            out.append(
+                f"<details><summary>{verdict.ICON[d.decision]} {anchor(f)}: {html.escape(h.title)}</summary>\n\n"
+                f"{block(f, d, h)}</details>\n"
+            )
+    if dependent:
+        s = "s" if len(dependent) != 1 else ""
+        out.append(
+            f"<details><summary>{len(dependent)} job{s} only failed because another job failed: "
+            "nothing of their own to retry or fix</summary>\n"
+        )
+        out += [f"- {anchor(f)}: {md_text(d.reason)}" for f, d in dependent]
+        out.append("\n</details>\n")
+    if errors:
+        out.append(f"**Not triaged ({len(errors)})**\n")
+        out += [f"- {e['url']}: {md_text(e['error'])}" for e in errors]
+        out.append("")
+    return "\n".join(out) + "\n" + FOOTER
 
 
 def issue_drafts(root: Path, minimum: int) -> list[dict[str, Any]]:
     """One draft per test that flaked at least ``minimum`` times, with every run as evidence."""
-    return issue_drafts_from(triage.replay([f for f in dataset.load(root) if f.log.strip()]), minimum)
+    return issue_drafts_from(triage.replay([f for f in load_or_exit(root) if f.log.strip()]), minimum)
 
 
 def issue_drafts_from(pairs: list[tuple[dataset.Failure, triage.Decision]], minimum: int) -> list[dict[str, Any]]:
@@ -128,13 +206,15 @@ def issue_drafts_from(pairs: list[tuple[dataset.Failure, triage.Decision]], mini
             continue
         first = hits[0][1].evidence[0].text if hits[0][1].evidence else ""
         runs = "\n".join(f"- {f.created_at[:10]} · {f.job} · [{f.sha[:7]}]({f.url}) · passed on retry" for f, _ in hits[:15])
+        once = len(hits) == 1  # one pass on a re-run is an observation, not yet a flaky test
+        how_often = "once. One time is not a pattern yet: watch it before filing" if once else f"{len(hits)} times"
         out.append(
             {
-                "title": f"Flaky: {test}",
+                "title": f"Flaked once: {test}" if once else f"Flaky: {test}",
                 "test": test,
                 "flakes": len(hits),
                 "body": (
-                    f"`{test}` failed and then passed on a re-run of the same commit {len(hits)} times.\n\n"
+                    f"`{test}` failed and then passed on a re-run of the same commit {how_often}.\n\n"
                     f"First failing line:\n```\n{first}\n```\n\nRuns:\n{runs}\n\n"
                     "_Draft generated from public CI history. Not posted; a maintainer decides._"
                 ),
@@ -160,10 +240,18 @@ def failed_jobs(repo: str, run_id: int, token: str) -> list[str]:
 
 
 def triage_run(
-    repo: str, run_id: int, token: str, decide: Any, history: triage.History, emit: Any = None
+    repo: str,
+    run_id: int,
+    token: str,
+    decide: Any,
+    history: triage.History,
+    emit: Any = None,
+    track: verdict.Track | None = None,
+    decided: list[tuple[dataset.Failure, triage.Decision]] | None = None,
 ) -> list[dict[str, Any]]:
     """Every failed job of one run, decided; a job GitHub does not return is reported, not fatal. Each
-    verdict is passed to ``emit`` as soon as it is decided, so a step that times out keeps what it had."""
+    verdict is passed to ``emit`` as soon as it is decided, so a step that times out keeps what it had.
+    ``decided`` collects the pairs for the summary of the whole run."""
     out = []
     for url in failed_jobs(repo, run_id, token):
         try:
@@ -177,10 +265,39 @@ def triage_run(
             if emit:
                 emit(f"### ⚠️ Not triaged\n\n{url}: {md_text(row['error'])}\n\n")
             continue
-        out.append({"job": f.job, "url": f.url, **asdict(d)})
+        out.append(as_row(f, d, track))
+        if decided is not None:
+            decided.append((f, d))
         if emit:
-            emit(as_markdown(f, d))
+            emit(as_markdown(f, d, track))
     return out
+
+
+def as_row(f: dataset.Failure, d: triage.Decision, track: verdict.Track | None) -> dict[str, Any]:
+    """One decision as JSON: the decision itself, and the headline a person would read for it."""
+    h = verdict.headline(d, track)
+    return {"job": f.job, "url": f.url, **asdict(d), "headline": h.title, "basis": h.basis}
+
+
+def learn(root: Path) -> tuple[triage.History, verdict.Track]:
+    """History for the rules and the tally for the headlines, from collected data."""
+    return verdict.learn([x for x in load_or_exit(root) if x.log.strip()])
+
+
+def load_or_exit(root: Path) -> list[dataset.Failure]:
+    """The collected failures, or one line that says what is wrong with the data (no traceback)."""
+    try:
+        return dataset.load(root)
+    except dataset.DataError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def replace_tail(path: Path, offset: int, text: str) -> None:
+    """Put ``text`` in place of everything this step appended after ``offset``; what earlier steps wrote stays."""
+    with path.open("r+b") as fh:
+        fh.seek(offset)
+        fh.truncate()
+        fh.write(text.encode("utf-8"))
 
 
 def main() -> None:
@@ -213,24 +330,31 @@ def main() -> None:
         raise SystemExit("set GITHUB_TOKEN")
     llm.load_local_env()
     decide = triage.decide if a.no_model else diagnose.with_model()
-    # without history the rules that learn from past retries cannot fire: the evals measure them with it
-    history = triage.learned([x for x in dataset.load(a.history) if x.log.strip()]) if a.history else triage.History()
+    # without history the rules that learn from past retries cannot fire: the evals measure them with it.
+    # The same history gives the count each headline quotes; without it a headline claims no likelihood.
+    history, track = learn(a.history) if a.history else (triage.History(), None)
     if a.cmd == "run":
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
             raise SystemExit("--repo is OWNER/REPO")
+        before = a.summary_file.stat().st_size if a.summary_file and a.summary_file.exists() else 0
 
-        def emit(md: str) -> None:
+        def emit(md: str) -> None:  # verdict by verdict while the run is read: a step that times out keeps them
             if a.summary_file:
                 with a.summary_file.open("a", encoding="utf-8") as fh:
                     fh.write(md)
-            else:
-                sys.stdout.write(md)
 
         if not a.no_model:
             decide = diagnose.with_model(budget=[0.0], max_usd=a.max_usd)
-        rows = triage_run(a.repo, a.run_id, token, decide, history, emit)
-        if not rows:
-            emit("No failed job in this run.\n")
+        decided: list[tuple[dataset.Failure, triage.Decision]] = []
+        rows = triage_run(a.repo, a.run_id, token, decide, history, emit, track, decided)
+        # everything is decided: the verdicts written one by one give way to the summary of the whole run
+        whole = run_markdown(decided, [x for x in rows if "error" in x], track) if rows else "No failed job in this run.\n"
+        if a.summary_file and a.summary_file.exists():
+            replace_tail(a.summary_file, before, whole)
+        elif a.summary_file:
+            a.summary_file.write_text(whole, encoding="utf-8")
+        else:
+            sys.stdout.write(whole)
         if a.json_out:
             a.json_out.write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
         if rows and all("error" in x for x in rows):
@@ -239,9 +363,9 @@ def main() -> None:
     f = fetch_failure(a.url, token)
     d = decide(f, history)
     if a.summary:
-        sys.stdout.write(as_markdown(f, d))
+        sys.stdout.write(as_markdown(f, d, track))
     else:
-        print(json.dumps({"job": f.job, "url": f.url, **asdict(d)}, indent=1, ensure_ascii=False))
+        print(json.dumps(as_row(f, d, track), indent=1, ensure_ascii=False))
 
 
 _ = API  # re-exported for callers that build their own client

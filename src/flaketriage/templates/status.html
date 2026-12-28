@@ -12,9 +12,9 @@
   <div class="card">
     <h3>Collected data</h3>
     <dl class="facts">
-      <dt>Repository</dt><dd>{{ st.meta.repo or 'OpenAEV-Platform/openaev' }}</dd>
+      <dt>Repository</dt><dd>{{ repo or 'none collected yet' }}</dd>
       <dt>Collected</dt><dd class="num">{{ st.meta.collected_at | when if st.meta.collected_at else '—' }}</dd>
-      <dt>Window</dt><dd class="num">{{ st.meta.days or 45 }} days</dd>
+      <dt>Window</dt><dd class="num">{{ (st.meta.days ~ ' days') if st.meta.days else '—' }}</dd>
       <dt>Job failures</dt><dd class="num">{{ st.total_failures | num }}</dd>
       <dt>With a log excerpt</dt><dd class="num">{{ st.rows | length | num }} <span class="muted">({{ st.without_log | num }} logs expired)</span></dd>
       <dt>Outcome</dt><dd class="num">{% for k in ('flake', 'persists', 'unlabelled') %}{{ OUTCOME_LABEL[k] | lower }} {{ labels[k] | num }}{% if not loop.last %} · {% endif %}{% endfor %}</dd>

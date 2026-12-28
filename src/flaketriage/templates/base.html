@@ -6,7 +6,7 @@
 <meta name="robots" content="noindex">
 <meta name="color-scheme" content="light dark">
 <title>{% block title %}Flake triage{% endblock %} · flake-triage</title>
-<meta name="description" content="Which failed CI jobs were worth a retry, with the log lines behind every decision.">
+<meta name="description" content="Re-run a failed CI job, or fix the code? A verdict with the log line behind it.">
 <link rel="preload" href="/static/fonts/ibm-plex-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/app.css?v={{ version }}">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
@@ -16,24 +16,28 @@
 <a class="sr" href="#content">Skip to content</a>
 <header class="top">
   <div class="wrap top-in">
-    <a class="brand" href="/"><img src="/static/favicon.svg" alt="" width="24" height="24"> flake-triage <small>· OpenAEV CI</small></a>
+    <a class="brand" href="/"><img src="/static/favicon.svg" alt="" width="24" height="24"> flake-triage <small>· {{ repo_short ~ ' CI' if repo_short else 'no data yet' }}</small></a>
     <nav class="main" aria-label="Main">
       {% set p = path %}
       <a href="/" {% if p == '/' %}aria-current="page"{% endif %}>Overview</a>
       <a href="/failures" {% if p.startswith('/failures') %}aria-current="page"{% endif %}>Failures</a>
       <a href="/tests" {% if p.startswith('/test') and not p.startswith('/triage') %}aria-current="page"{% endif %}>Flaky tests</a>
-      <a href="/triage" {% if p == '/triage' %}aria-current="page"{% endif %}>Triage a job</a>
+      <a href="/triage" {% if p == '/triage' %}aria-current="page"{% endif %}>Check a job</a>
       <a href="/quality" {% if p == '/quality' %}aria-current="page"{% endif %}>Quality</a>
       <a href="/status" {% if p == '/status' %}aria-current="page"{% endif %}>Status</a>
     </nav>
   </div>
 </header>
 <main class="wrap" id="content" data-state="{{ state | default('ready') }}">
+{% if problem %}
+<div class="note warn data-problem" role="alert">{{ m.icon('alert') }} <strong>The collected data could not be read.</strong> {{ problem }} Then restart this server.</div>
+{% endif %}
 {% block content %}{% endblock %}
 </main>
 <footer class="wrap foot">
-  <p>Public GitHub Actions history of OpenAEV-Platform/openaev, collected through the GitHub API{% if data_until %}, up to {{ data_until | when }} UTC{% endif %}. Not affiliated with the OpenAEV project.</p>
-  <p>Read-only: the triage suggests; re-running a job, commenting and opening issues stay with people.</p>
+  {% if repo %}<p>{{ 'Public ' if own }}GitHub Actions history of {{ repo }}, collected through the GitHub API{% if data_until %}, up to {{ data_until | when }} UTC{% endif %}.{% if own %} Not affiliated with the OpenAEV project.{% endif %}</p>
+  {% else %}<p>No collected data on this server yet.</p>{% endif %}
+  <p>Read-only towards GitHub: the tool suggests; re-running a job, commenting and opening issues stay with people.</p>
   <p>© 2026 Mykhailo Zvir · MIT · v{{ version }}</p>
 </footer>
 </body>

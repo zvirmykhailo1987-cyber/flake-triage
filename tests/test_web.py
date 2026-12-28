@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from test_full_cycle import cycle  # noqa: F401  (the synthetic project, built once per module)
 
-from flaketriage import cli, console, web
+from flaketriage import cli, console, evals, web
 
 
 @pytest.fixture
@@ -215,3 +215,53 @@ def test_job_addresses_are_parsed_strictly() -> None:
         "https://[::1/",
     ):
         assert cli.parse_job_url(bad) is None, bad
+
+
+def test_a_person_can_mark_a_failure_see_it_in_the_list_and_undo_it(
+    cycle: dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """B2: the failure page lets a person record their own conclusion; it shows and it can be taken back."""
+    monkeypatch.setenv("FLAKE_MARKS", str(tmp_path / "marks.json"))
+    c = TestClient(web.create_app(cycle["store"]), base_url="https://testserver")
+    jid = 1151
+    token = c.get(f"/failures/{jid}").cookies.get(web.CSRF_COOKIE)
+    assert "Your conclusion" in c.get(f"/failures/{jid}").text  # the card is offered
+    r = c.post(f"/failures/{jid}/mark", data={"mark": "real", "csrf": token}, follow_redirects=False)
+    assert r.status_code == 303
+    assert "marked: real failure" in c.get(f"/failures/{jid}").text.lower()
+    assert f"/failures/{jid}" in c.get("/failures", params={"mark": "real"}).text
+    assert f"/failures/{jid}" not in c.get("/failures", params={"mark": "flake"}).text
+    token = c.get(f"/failures/{jid}").cookies.get(web.CSRF_COOKIE)
+    c.post(f"/failures/{jid}/mark", data={"mark": "clear", "csrf": token}, follow_redirects=False)
+    assert "marked:" not in c.get(f"/failures/{jid}").text.lower()
+
+
+def test_the_filter_travels_to_a_failure_and_back(client: TestClient) -> None:
+    """B2: opening a failure from a filtered list keeps 'next' and 'all failures' inside that filter."""
+    page = client.get("/failures/1151", params={"decision": "no_retry", "period": "holdout"}).text
+    assert "decision=no_retry" in page and "period=holdout" in page  # the back link and next carry the filter
+    assert "Next failure" in page
+
+
+def test_an_empty_server_explains_how_to_collect_instead_of_a_500(tmp_path: Any) -> None:
+    """B3/B4: with no data the first screen is a 'nothing collected yet' guide, not a crash, and it never
+    presents another project's committed numbers as its own."""
+    (tmp_path / "runs.jsonl").write_text("", encoding="utf-8")
+    st = console.Store(tmp_path, evals.HOLDOUT_FROM)
+    assert st.own is False and not st.rows
+    c = TestClient(web.create_app(st), base_url="https://testserver")
+    home = c.get("/")
+    assert home.status_code == 200 and "No failures collected yet" in home.text
+    for route in ("/", "/quality", "/status"):
+        body = c.get(route).text
+        assert body.count("618") == 0 and "7 106" not in body  # OpenAEV's committed figures are not shown
+
+
+def test_triage_form_names_what_it_can_do_before_anything_is_typed(cycle: dict[str, Any]) -> None:  # noqa: F811
+    """Req 4: when live checks are off, the form says so up front and names the collected range, not a 404 after."""
+    st = cycle["store"]
+    c = TestClient(web.create_app(st), base_url="https://testserver")
+    page = c.get("/triage").text
+    assert "Checking brand-new jobs is off on this server" in page
+    assert "flake-triage job" in page  # the terminal way out
+    assert console.span(st.rows[-1].f.created_at, st.rows[0].f.created_at) in page  # the collected range, named

@@ -424,7 +424,7 @@ def test_cli_job_and_issues(
     monkeypatch.setattr(sys, "argv", ["x", "issues", "--data", str(collected), "--min", "1"])
     cli.main()
     drafts = json.loads(capsys.readouterr().out)
-    assert drafts[0]["title"].startswith("Flaky: ThreatArsenalApiTest.") and drafts[0]["flakes"] == 1
+    assert drafts[0]["title"].startswith("Flaked once: ThreatArsenalApiTest.") and drafts[0]["flakes"] == 1
     with pytest.raises(SystemExit):
         cli.fetch_failure("https://example.com/not-a-job", "t")
     monkeypatch.delenv("GITHUB_TOKEN")

@@ -17,6 +17,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -146,7 +147,34 @@ def pack_excerpts(root: Path) -> Path:
     return path
 
 
+class DataError(ValueError):
+    """The collected data cannot be read. The message is for a person: what is wrong and what to do."""
+
+
+COLLECT_HINT = "Collect it with: flake-collect --repo OWNER/REPO --out {root}"
+
+
 def load(root: Path, with_logs: bool = True) -> list[Failure]:
+    """Every failure in ``root``. Missing, truncated or foreign files end in a :class:`DataError` that
+    names the file and the next step, never in a bare traceback."""
+    hint = COLLECT_HINT.format(root=root)
+    try:
+        return _load(root, with_logs)
+    except FileNotFoundError as exc:
+        raise DataError(f"No collected runs in {root} (runs.jsonl.gz or runs.jsonl is expected there). {hint}") from exc
+    except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError) as exc:
+        raise DataError(f"A file in {root} is damaged or is not what flake-collect wrote ({type(exc).__name__}). {hint}") from exc
+    except json.JSONDecodeError as exc:
+        raise DataError(
+            f"A line in {root} is not valid JSON (a truncated download, or a file of another kind): {exc.msg}. {hint}"
+        ) from exc
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise DataError(
+            f"The runs in {root} lack the field {exc} that flake-collect writes: this is not its output. {hint}"
+        ) from exc
+
+
+def _load(root: Path, with_logs: bool) -> list[Failure]:
     rows = [json.loads(x) for x in read_runs(root).splitlines() if x.strip()]
     out = [f for r in rows for f in failures_of(r)]
     if with_logs:

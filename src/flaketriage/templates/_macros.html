@@ -8,6 +8,16 @@
 <span class="chip {{ d }}{{ ' big' if big }}">{{ icon(ic) }}{{ DECISION_LABEL[d] }}</span>
 {%- endmacro %}
 
+{# a command or an address to copy: one click selects all of it (the CSP allows no script) #}
+{% macro copy(text) -%}
+<code class="copy" tabindex="0" title="Click to select it all, then copy">{{ text }}</code>
+{%- endmacro %}
+
+{# a person's own conclusion about a failure #}
+{% macro marked(mark) -%}
+{%- if mark -%}<span class="tag mark {{ mark.mark }}">{{ icon('pen') }}marked: {{ MARK_LABEL[mark.mark] | lower }}</span>{%- endif -%}
+{%- endmacro %}
+
 {% macro outcome(label) -%}
 <span class="outcome {{ label }}">{{ OUTCOME_LABEL[label] }}</span>
 {%- endmacro %}

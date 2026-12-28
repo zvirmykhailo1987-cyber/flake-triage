@@ -19,7 +19,7 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from flaketriage import cli, llm, triage
+from flaketriage import cli, llm, triage, verdict
 from flaketriage.console import Row, Store
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, idempotent_hint=True, open_world_hint=False)
@@ -50,6 +50,7 @@ def _row(row: Row) -> dict[str, Any]:
         "job": row.f.job,
         "url": row.f.url,
         "decision": d.decision,
+        "headline": verdict.headline(d, store().track).title,  # what was measured for this kind of failure
         "rule": d.rule,
         "rule_says": triage.RULES.get(d.rule, d.rule),
         "reason": d.reason,

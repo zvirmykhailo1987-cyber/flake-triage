@@ -13,13 +13,16 @@ Live triage of a job that is not in the collected data needs ``FLAKE_LIVE=1`` an
 from __future__ import annotations
 
 import hmac
+import json
 import math
 import os
+import re
 import secrets
 import threading
 import time
 from collections import Counter, OrderedDict, deque
-from datetime import date, datetime
+from collections.abc import Mapping
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -32,8 +35,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from flaketriage import __version__, cli, llm, triage
-from flaketriage.console import Row, Store
+from flaketriage import __version__, cli, llm, triage, verdict
+from flaketriage.console import Row, Store, span
 from flaketriage.excerpt import lines_of
 from flaketriage.paths import HOME
 
@@ -41,8 +44,11 @@ HERE = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(HERE / "templates"))
 CSRF_COOKIE = "ft_csrf"
 PAGE = 50
+RERUN_DAYS = 30  # GitHub re-runs a job only this long after the run first ran
 DECISION_LABEL = {"retry": "Retry", "no_retry": "Do not retry", "unsure": "Unsure"}
 OUTCOME_LABEL = {"flake": "Passed on retry", "persists": "Failed again", "unlabelled": "Not re-run"}
+MARK_LABEL = {"flake": "It was a flake", "real": "Real failure"}
+PERIODS = ("all", "dev", "holdout")
 KIND_LABEL = {
     "build": "Build",
     "test": "Test",
@@ -82,10 +88,89 @@ def short_test(name: str) -> str:
     return head.rsplit("/", 1)[-1] + sep + tail
 
 
+def ratio(part: float, whole: float) -> float | None:
+    """A share, or nothing to show when there is nothing to divide by (an empty or one-sided dataset)."""
+    return part / whole if whole else None
+
+
+def plural(n: int, one: str, many: str | None = None) -> str:
+    """'1 job', '2 jobs': the count with its noun."""
+    return f"{num(n)} {one if n == 1 else (many or one + 's')}"
+
+
 templates.env.filters.update(minutes=minutes, num=num, pct=pct, when=when, when_short=when_short, short_test=short_test)
 templates.env.globals.update(
-    DECISION_LABEL=DECISION_LABEL, OUTCOME_LABEL=OUTCOME_LABEL, KIND_LABEL=KIND_LABEL, RULES=triage.RULES, num=num
+    DECISION_LABEL=DECISION_LABEL,
+    OUTCOME_LABEL=OUTCOME_LABEL,
+    KIND_LABEL=KIND_LABEL,
+    MARK_LABEL=MARK_LABEL,
+    RULES=triage.RULES,
+    SAYS=verdict.SAYS,
+    STRONG=verdict.STRONG,
+    num=num,
+    ratio=ratio,
+    plural=plural,
 )
+
+
+class Marks:
+    """What a person concluded about a failure: "it was a flake" or "a real failure". One small JSON file,
+    one entry per job, two possible values, each with its time; undone by removing the entry. It records
+    a person's conclusion for the team and changes nothing in how failures are decided."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path  # None: marking is switched off on this server
+        self.lock = threading.Lock()
+        self.data: dict[int, dict[str, str]] = self._read()
+
+    def _read(self) -> dict[int, dict[str, str]]:
+        if self.path is None or not self.path.exists():
+            return {}
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            return {int(k): {"mark": v["mark"], "at": str(v["at"])} for k, v in raw.items() if v.get("mark") in MARK_LABEL}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return {}  # an unreadable file is an empty one; the next mark writes a good one
+
+    @property
+    def on(self) -> bool:
+        return self.path is not None
+
+    def get(self, job_id: int) -> dict[str, str] | None:
+        return self.data.get(job_id)
+
+    def set(self, job_id: int, mark: str | None) -> bool:
+        """Record a mark (or remove it with None). False when the file could not be written: nothing changed."""
+        if self.path is None:
+            return False
+        with self.lock:
+            old = self.data.get(job_id)
+            if mark is None:
+                self.data.pop(job_id, None)
+            else:
+                self.data[job_id] = {"mark": mark, "at": datetime.now(UTC).isoformat(timespec="seconds")}
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({str(k): v for k, v in self.data.items()}, indent=1), encoding="utf-8")
+                tmp.replace(self.path)
+            except OSError:
+                if old is None:
+                    self.data.pop(job_id, None)
+                else:
+                    self.data[job_id] = old
+                return False
+        return True
+
+
+def marks_for(st: Store) -> Marks:
+    """Where this server keeps people's marks: FLAKE_MARKS (a file, or "off"), else a file in the user's
+    home folder named after the repository, so the collected data itself is never written to."""
+    where = os.environ.get("FLAKE_MARKS", "")
+    if where.lower() == "off":
+        return Marks(None)
+    name = re.sub(r"[^\w.-]+", "-", st.repo or st.root.name).strip("-") or "data"
+    return Marks(Path(where) if where else Path.home() / ".flake-triage" / f"marks-{name}.json")
 
 
 class RateLimiter:
@@ -173,11 +258,32 @@ def chart_days(days: list[dict[str, Any]], holdout: str, width: int = 960, heigh
     }
 
 
-def create_app(store: Store | None = None) -> FastAPI:
+def next_step(row: Row) -> dict[str, Any]:
+    """What a person does after reading the verdict, from the data of the job itself: the command that
+    re-runs it, or the log line and the tests to start the fix from."""
+    d, f = row.final, row.f
+    created = datetime.fromisoformat(f.created_at)
+    kind = "other_job" if d.rule == "dependent" else {"retry": "rerun", "no_retry": "fix"}.get(d.decision, "choose")
+    return {
+        "kind": kind,
+        "job_url": cli.job_address(f.url),
+        "run_url": cli.run_address(f.url),
+        "command": cli.rerun_command(f.url) if kind in ("rerun", "choose") else None,
+        "too_old": datetime.now(UTC) - created > timedelta(days=RERUN_DAYS),
+        "days": RERUN_DAYS,
+        "quote": d.evidence[0] if d.evidence else None,
+        "tests": d.tests[:3],
+        "more_tests": max(0, len(d.tests) - 3),
+        "touched": [c for c in f.changed_files if triage.TEST_FILE.search(c)][:3] if d.rule == "change_touches_test" else [],
+    }
+
+
+def create_app(store: Store | None = None, marks: Marks | None = None) -> FastAPI:
     llm.load_local_env()
     app = FastAPI(title="Flake triage", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
     st = store or Store()
+    mk = marks or marks_for(st)
     live = os.environ.get("FLAKE_LIVE") == "1" and bool(os.environ.get("GITHUB_TOKEN"))
     live_repos = {
         r.strip().lower() for r in os.environ.get("FLAKE_LIVE_REPOS", "OpenAEV-Platform/openaev").split(",") if r.strip()
@@ -212,6 +318,13 @@ def create_app(store: Store | None = None) -> FastAPI:
             "live": live,
             "version": __version__,
             "data_until": st.rows[0].f.created_at if st.rows else "",
+            "data_span": span(st.rows[-1].f.created_at, st.rows[0].f.created_at) if st.rows else "",
+            "repo": st.repo,
+            "repo_short": "OpenAEV" if st.own else st.repo.rsplit("/", 1)[-1],
+            "own": st.own,
+            "problem": st.problem,
+            "has_rows": bool(st.rows),
+            "marks_on": mk.on,
         }
         return templates.TemplateResponse(request, name, {**base, **ctx}, status_code=status)
 
@@ -220,6 +333,72 @@ def create_app(store: Store | None = None) -> FastAPI:
         if row is None:
             raise HTTPException(404, "No failure with this job id in the collected data.")
         return row
+
+    def csrf_token(request: Request) -> str:
+        """The token of this browser's forms: the one it already has, so a second open tab keeps working."""
+        return request.cookies.get(CSRF_COOKIE, "") or secrets.token_urlsafe(24)
+
+    def with_token(resp: Response, token: str) -> Response:
+        resp.set_cookie(CSRF_COOKIE, token, httponly=True, samesite="strict", secure=secure_cookie, max_age=3600)
+        return resp
+
+    def forged(request: Request, csrf: str) -> str:
+        """Why a posted form is refused, or '' when its token is the one this browser was given."""
+        cookie = request.cookies.get(CSRF_COOKIE, "")
+        if not cookie or not hmac.compare_digest(cookie.encode(), csrf.encode()):
+            return "The form had expired (it is kept for an hour)."
+        return ""
+
+    def filters(q: Mapping[str, str]) -> dict[str, Any]:
+        """The filters of the failures list, cleaned. The same set travels to a failure's page and back,
+        so "next" and "all failures" stay inside the list the person was working through."""
+        run = q.get("run", "")
+        return {
+            "period": q.get("period", "all") if q.get("period", "all") in PERIODS else "all",
+            "decision": q.get("decision", "") if q.get("decision", "") in DECISION_LABEL else "",
+            "kind": q.get("kind", "") if q.get("kind", "") in KIND_LABEL else "",
+            "outcome": q.get("outcome", "") if q.get("outcome", "") in OUTCOME_LABEL else "",
+            "rule": q.get("rule", "") if q.get("rule", "") in triage.RULES else "",
+            "job": q.get("job", "")[:200],
+            "q": q.get("q", "")[:120],
+            "run": int(run) if run.isascii() and run.isdigit() and len(run) < 19 else 0,
+            "mark": q.get("mark", "") if q.get("mark", "") in (*MARK_LABEL, "none") else "",
+        }
+
+    def listed(f: dict[str, Any]) -> list[Row]:
+        rows = st.filter(**{k: v for k, v in f.items() if k != "mark"})
+        if f["mark"] == "none":
+            return [r for r in rows if mk.get(r.f.job_id) is None]
+        if f["mark"]:
+            return [r for r in rows if (mk.get(r.f.job_id) or {}).get("mark") == f["mark"]]
+        return rows
+
+    def query(f: dict[str, Any], **more: Any) -> str:
+        """'?decision=no_retry&period=holdout' for the filters that are set, '' when none is."""
+        params = {k: v for k, v in {**f, **more}.items() if v and v != "all"}
+        return "?" + urlencode(params) if params else ""
+
+    def around(row: Row, f: dict[str, Any]) -> dict[str, Any]:
+        """The neighbours of a failure in the filtered list it was opened from (newest first)."""
+        rows = listed(f)
+        ids = [r.f.job_id for r in rows]
+        key = (row.f.created_at, row.f.job_id)
+        if row.f.job_id in ids:
+            i = ids.index(row.f.job_id)
+            newer, older, at = (rows[i - 1] if i else None), (rows[i + 1] if i + 1 < len(rows) else None), i + 1
+        else:  # it is not in this list (a mark moved it out, or it was opened from elsewhere): step by time
+            after = [r for r in rows if (r.f.created_at, r.f.job_id) < key]
+            before = [r for r in rows if (r.f.created_at, r.f.job_id) > key]
+            newer, older, at = (before[-1] if before else None), (after[0] if after else None), 0
+        return {
+            "next": older,
+            "prev": newer,
+            "at": at,
+            "of": len(rows),
+            "qs": query(f),
+            "back": "/failures" + query(f, page_n=(at - 1) // PAGE + 1 if at > PAGE else 0),
+            "filtered": bool(query(f)),
+        }
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
@@ -245,6 +424,12 @@ def create_app(store: Store | None = None) -> FastAPI:
                 attention.append(r)
             if len(attention) == 6:
                 break
+        # one verdict as a person meets it: the newest scored "do not retry" of the check period with a log line
+        example = next(
+            (r for r in st.rows if r.period == "holdout" and r.scored and r.final.decision == "no_retry" and r.final.evidence),
+            None,
+        )
+        days = sorted(r.f.created_at[:10] for r in st.rows if r.period == "holdout" and r.scored)
         return page(
             request,
             "home.html",
@@ -254,42 +439,18 @@ def create_app(store: Store | None = None) -> FastAPI:
             flaky=st.flaky_tests(3)[:6],
             attention=attention,
             report=st.report,
+            example=example,
+            example_h=verdict.headline(example.final, st.track) if example else None,
+            check_span=span(days[0], days[-1]) if days else "",
+            total_rows=len(st.rows),
         )
 
     @app.get("/failures", response_class=HTMLResponse)
-    def failures(
-        request: Request,
-        period: str = "all",
-        decision: str = "",
-        kind: str = "",
-        outcome: str = "",
-        rule: str = "",
-        job: str = "",
-        q: str = "",
-        page_n: int = 1,
-    ) -> HTMLResponse:
-        period = period if period in ("all", "dev", "holdout") else "all"
-        decision = decision if decision in DECISION_LABEL else ""
-        kind = kind if kind in KIND_LABEL else ""
-        outcome = outcome if outcome in OUTCOME_LABEL else ""
-        rule = rule if rule in triage.RULES else ""
-        q = q[:120]
-        rows = st.filter(period=period, decision=decision, kind=kind, outcome=outcome, rule=rule, job=job, q=q)
+    def failures(request: Request, page_n: int = 1) -> HTMLResponse:
+        f = filters(request.query_params)
+        rows = listed(f)
         pages = max(1, math.ceil(len(rows) / PAGE))
         page_n = min(max(1, page_n), pages)
-        params = {
-            k: v
-            for k, v in {
-                "period": period,
-                "decision": decision,
-                "kind": kind,
-                "outcome": outcome,
-                "rule": rule,
-                "job": job,
-                "q": q,
-            }.items()
-            if v and v != "all"
-        }
         return page(
             request,
             "failures.html",
@@ -298,13 +459,15 @@ def create_app(store: Store | None = None) -> FastAPI:
             counts=Counter(r.final.decision for r in rows),
             page_n=page_n,
             pages=pages,
-            f={"period": period, "decision": decision, "kind": kind, "outcome": outcome, "rule": rule, "job": job, "q": q},
+            f=f,
             families=st.families(),
-            qs=lambda **kw: "?" + urlencode({**params, **kw}),
+            qs=lambda **kw: query(f, **kw),
+            row_qs=query(f),
+            marks=mk.data,
         )
 
     @app.get("/failures/{job_id}", response_class=HTMLResponse)
-    def failure(request: Request, job_id: int) -> HTMLResponse:
+    def failure(request: Request, job_id: int, saved: str = "") -> Response:
         row = row_of(job_id)
         history = [
             {
@@ -315,15 +478,38 @@ def create_app(store: Store | None = None) -> FastAPI:
             }
             for t in row.final.tests[:10]
         ]
-        return page(
+        token = csrf_token(request)
+        resp = page(
             request,
             "failure.html",
             r=row,
+            h=verdict.headline(row.final, st.track),
+            step=next_step(row),
+            nav=around(row, filters(request.query_params)),
+            mark=mk.get(job_id),
+            not_saved=saved == "no",
+            same_run=sum(r.f.run_id == row.f.run_id for r in st.rows) - (job_id in st.by_id),
+            csrf=token,
             lines=excerpt_view(row),
             history=history,
-            markdown=cli.as_markdown(row.f, row.final),
+            markdown=cli.as_markdown(row.f, row.final, st.track),
             live_row=job_id in recent and job_id not in st.by_id,
         )
+        return with_token(resp, token)
+
+    @app.post("/failures/{job_id}/mark")
+    def mark_post(request: Request, job_id: int, mark: str = Form(""), csrf: str = Form("")) -> Response:
+        """A person's own conclusion about one failure; "clear" takes it back."""
+        row_of(job_id)
+        if why := forged(request, csrf):
+            raise HTTPException(403, why + " Open the failure again and repeat.")
+        if not mk.on:
+            raise HTTPException(404, "Marking is switched off on this server.")
+        if mark not in (*MARK_LABEL, "clear"):
+            raise HTTPException(400, "A mark is one of: it was a flake, real failure.")
+        ok = mk.set(job_id, None if mark == "clear" else mark)
+        qs = query(filters(request.query_params), saved="" if ok else "no")
+        return Response(status_code=303, headers={"Location": f"/failures/{job_id}{qs}"})
 
     @app.get("/tests", response_class=HTMLResponse)
     def tests(request: Request, min_flakes: int = 2) -> HTMLResponse:
@@ -336,15 +522,28 @@ def create_app(store: Store | None = None) -> FastAPI:
         if t is None:
             raise HTTPException(404, "This test never failed in the collected data.")
         rows = [st.by_id[i] for i in t.rows]
-        drafts = [d for d in cli.issue_drafts_from([(r.f, r.final) for r in reversed(rows)], 1) if d["test"] == name]
+        # a draft is offered from the second pass on a re-run: one pass is an observation, not a flaky test
+        drafts = [d for d in cli.issue_drafts_from([(r.f, r.final) for r in reversed(rows)], 2) if d["test"] == name]
         return page(request, "test.html", t=t, rows=rows, draft=drafts[0] if drafts else None)
 
+    def triage_page(request: Request, status: int = 200, error: str | None = None, url: str = "") -> Response:
+        token = csrf_token(request)
+        resp = page(
+            request,
+            "triage.html",
+            status=status,
+            csrf=token,
+            error=error,
+            url=url,
+            examples=examples(),
+            live_repos=sorted(live_repos),
+            total_rows=len(st.rows),
+        )
+        return with_token(resp, token)
+
     @app.get("/triage", response_class=HTMLResponse)
-    def triage_form(request: Request) -> HTMLResponse:
-        token = secrets.token_urlsafe(24)
-        resp = page(request, "triage.html", csrf=token, error=None, url="", examples=examples())
-        resp.set_cookie(CSRF_COOKIE, token, httponly=True, samesite="strict", secure=secure_cookie, max_age=3600)
-        return resp
+    def triage_form(request: Request) -> Response:
+        return triage_page(request)
 
     def examples() -> list[Row]:
         picks: dict[str, Row] = {}
@@ -356,13 +555,13 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.post("/triage", response_class=HTMLResponse)
     def triage_post(request: Request, url: str = Form(""), csrf: str = Form("")) -> Response:
-        cookie = request.cookies.get(CSRF_COOKIE, "")
-        if not cookie or not hmac.compare_digest(cookie.encode(), csrf.encode()):
-            raise HTTPException(403, "The form expired. Open it again and resend.")
         url = url.strip()[:300]
+        if why := forged(request, csrf):
+            # refused, but nothing typed is lost: the same form comes back with the address and a fresh token
+            return triage_page(request, 403, why + " It is fresh now: press the button again.", url)
 
-        def again(error: str, status: int = 400) -> HTMLResponse:
-            return page(request, "triage.html", status=status, csrf=cookie, error=error, url=url, examples=examples())
+        def again(error: str, status: int = 400) -> Response:
+            return triage_page(request, status, error, url)
 
         parsed = cli.parse_job_url(url)
         if not parsed:
@@ -371,7 +570,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         if job_id in st.by_id or job_id in recent:
             return Response(status_code=303, headers={"Location": f"/failures/{job_id}"})
         if not live:
-            return again("This job is not in the collected data, and live triage is off on this server.", 404)
+            until = f" (it ends on {when(st.rows[0].f.created_at)} UTC)" if st.rows else ""
+            return again(
+                f"This job is not in the collected data{until}, and live triage is off on this server. "
+                "Pick one from the collected failures, or check this one from a terminal: flake-triage job URL",
+                404,
+            )
         if repo.lower() not in live_repos:
             return again(f"Live triage covers {', '.join(sorted(live_repos))} only.")
         ip = request.client.host if request.client else "?"
@@ -398,6 +602,8 @@ def create_app(store: Store | None = None) -> FastAPI:
             sim=st.simulation,
             fresh=st.fresh,
             cassette=st.cassette,
+            track=st.track,
+            split=sorted((k, r) for k, r in st.track.records.items() if ":" in k),
         )
 
     @app.get("/status", response_class=HTMLResponse)
@@ -405,7 +611,15 @@ def create_app(store: Store | None = None) -> FastAPI:
         kinds = Counter(r.final.kind for r in st.rows)
         labels = Counter(r.f.label for r in st.rows)
         return page(
-            request, "status.html", st=st, kinds=kinds, labels=labels, live_model=live_model, live_repos=sorted(live_repos)
+            request,
+            "status.html",
+            st=st,
+            kinds=kinds,
+            labels=labels,
+            live_model=live_model,
+            live_repos=sorted(live_repos),
+            marks_n=len(mk.data),
+            marks_path=str(mk.path) if mk.path else "",
         )
 
     @app.get("/report")
@@ -429,6 +643,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "url": row.f.url,
             "created_at": row.f.created_at,
             "decision": d.decision,
+            "headline": verdict.headline(d, st.track).title,
             "kind": d.kind,
             "rule": d.rule,
             "reason": d.reason,

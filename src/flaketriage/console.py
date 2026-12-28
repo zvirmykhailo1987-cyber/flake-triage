@@ -17,12 +17,25 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from flaketriage import dataset, diagnose, evals, llm, triage
+from flaketriage import dataset, diagnose, evals, llm, triage, verdict
 from flaketriage.dataset import Failure
 from flaketriage.paths import DATA, EVALS, HOME
 from flaketriage.triage import NO_RETRY, Decision
 
 DROPPED = "Model answer dropped"
+NO_CASSETTE: dict[str, Any] = {"answers": 0, "cost_usd": 0.0, "median_ms": None, "model": None}
+
+
+def span(first: str, last: str) -> str:
+    """'2026-11-18', '2026-11-22' -> '18 to 22 Nov 2026'; across months or years the longer forms."""
+    a, b = datetime.fromisoformat(first[:10]), datetime.fromisoformat(last[:10])
+    if a.date() == b.date():
+        return f"{b.day} {b:%b %Y}"
+    if (a.year, a.month) == (b.year, b.month):
+        return f"{a.day} to {b.day} {b:%b %Y}"
+    if a.year == b.year:
+        return f"{a.day} {a:%b} to {b.day} {b:%b %Y}"
+    return f"{a.day} {a:%b %Y} to {b.day} {b:%b %Y}"
 
 
 @dataclass
@@ -105,7 +118,11 @@ class Store:
         self.root = root or DATA / "openaev"
         self.holdout_from = holdout_from
         t0 = datetime.now(UTC)
-        allf = dataset.load(self.root)
+        self.problem = ""  # why the data could not be read, in words for a person; pages show it instead of numbers
+        try:
+            allf = dataset.load(self.root)
+        except dataset.DataError as exc:
+            allf, self.problem = [], str(exc)
         self.total_failures = len(allf)
         with_log = [f for f in allf if f.log.strip()]
         self.without_log = len(allf) - len(with_log)
@@ -113,22 +130,41 @@ class Store:
         self.by_id = {r.f.job_id: r for r in self.rows}
         self.history = triage.learned(with_log)  # for triaging a new failure after all of these
         self.tests = self._tests()
-        meta = self.root / "meta.json"
-        self.meta: dict[str, Any] = json.loads(meta.read_text(encoding="utf-8")) if meta.exists() else {}
-        # the committed result files describe the committed dataset only, never another one loaded here
-        own = self.root.resolve() == (DATA / "openaev").resolve()
-        default = self._json(EVALS / "results" / "latest.json") if own else {}
-        self.report: dict[str, Any] = report if report is not None else default
-        self.simulation: dict[str, Any] = self._json(HOME / "docs" / "simulation.json") if own else {}
-        self.fresh: dict[str, Any] = self._json(EVALS / "results" / "fresh.json") if own else {}
-        self.cassette = self._cassette()
+        self.meta: dict[str, Any] = self._json(self.root / "meta.json")
+        # The committed result files describe the committed dataset only. flake-collect writes any repository
+        # into this same folder by default, so the folder alone proves nothing: the counts must match too.
+        default = self._json(EVALS / "results" / "latest.json")
+        labelled = sum(f.label in ("flake", "persists") for f in with_log)
+        self.own = (
+            self.root.resolve() == (DATA / "openaev").resolve()
+            and default.get("all_failures") == len(allf)
+            and default.get("labelled_with_log") == labelled
+        )
+        self.report: dict[str, Any] = report if report is not None else (default if self.own else {})
+        self.simulation: dict[str, Any] = self._json(HOME / "docs" / "simulation.json") if self.own else {}
+        self.fresh: dict[str, Any] = self._json(EVALS / "results" / "fresh.json") if self.own else {}
+        self.cassette = self._cassette() if self.report else dict(NO_CASSETTE)  # answers about the reported data only
+        self.repo = str(self.meta.get("repo") or ("OpenAEV-Platform/openaev" if self.own else ""))
         self.run_ids = {r.f.run_id for r in self.rows}
+        self.track = self._track()
         self.live_spend = [0.0]  # model cost of live triage in this process, capped per call of triage_live
         self.built_in_s = round((datetime.now(UTC) - t0).total_seconds(), 1)
 
     @staticmethod
     def _json(path: Path) -> dict[str, Any]:
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _track(self) -> verdict.Track:
+        """The tally every headline quotes: the scored failures of the check period, the very rows the
+        Quality page counts per rule (:meth:`by_rule` on the same period)."""
+        hold = [r for r in self.rows if r.period == "holdout"]
+        days = sorted(r.f.created_at[:10] for r in hold if r.scored)
+        where = f"in the check period ({span(days[0], days[-1])})" if days else "in the check period"
+        return verdict.Track(verdict.tally(((r.f, r.final) for r in hold), {r.f.job_id for r in hold if r.dependent}), where)
 
     def _cassette(self) -> dict[str, Any]:
         files = list((llm.CASSETTE / "triage").glob("*.json"))
@@ -269,10 +305,13 @@ class Store:
         rule: str = "",
         job: str = "",
         q: str = "",
+        run: int = 0,
     ) -> list[Row]:
         q = q.lower().strip()
         out = []
         for r in self.period(period):
+            if run and r.f.run_id != run:
+                continue
             if decision and r.final.decision != decision:
                 continue
             if kind and r.final.kind != kind:

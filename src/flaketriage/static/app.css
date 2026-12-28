@@ -51,7 +51,7 @@
     --ok-bg: oklch(0.27 0.045 155);
     --off: oklch(0.80 0.01 275);
     --off-bg: oklch(0.25 0.01 275);
-    --chart-blind: oklch(0.42 0.012 275);
+    --chart-blind: oklch(0.52 0.012 275);
     --sh-1: 0 1px 0 oklch(0 0 0 / .35), 0 2px 6px -2px oklch(0.1 0.03 275 / .45);
     --sh-2: 0 1px 0 oklch(0 0 0 / .4), 0 12px 30px -12px oklch(0.08 0.05 275 / .7);
     color-scheme: dark;
@@ -224,14 +224,15 @@ details[open] > summary { margin-bottom: var(--s2); }
 .list li { padding: 12px 0; border-bottom: 1px solid var(--line); display: flex; gap: var(--s3); justify-content: space-between; align-items: baseline; }
 .list li:last-child { border-bottom: 0; }
 .list .t { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; min-width: 0; }
-.big-n { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.big-n { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
 .empty { text-align: center; padding: var(--s7) var(--s4); color: var(--muted); }
 .empty .i { width: 28px; height: 28px; color: var(--faint); margin-bottom: var(--s2); }
 
 @media (max-width: 640px) {
   main.wrap { padding-top: var(--s5); }
   .top-in { gap: var(--s2); }
-  nav.main { margin-left: 0; width: 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  nav.main { margin-left: 0; width: 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent); }
   nav.main a { white-space: nowrap; }
   .kpi .v { font-size: 26px; }
   .card { padding: var(--s4); }
@@ -243,12 +244,13 @@ details[open] > summary { margin-bottom: var(--s2); }
 @media print { .top, form.filters, .pager { display: none; } body { background: #fff; } }
 .more { margin-top: var(--s3); }
 .counts { margin-bottom: var(--s3); }
+.count-pair { white-space: nowrap; }
 .decision-row { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
 .reason { font-size: 17px; margin-top: var(--s3); max-width: 72ch; }
 .cites-h { margin: var(--s5) 0 var(--s3); color: var(--muted); font-weight: 500; font-size: 13px; }
 .outcome-big { margin: var(--s2) 0; font-size: 17px; font-weight: 500; }
 .outcome-big .outcome { font-size: 17px; }
-.verdict-facts { margin-top: var(--s3); }
+dl.verdict-facts { margin-top: var(--s3); }
 .nowrap { white-space: nowrap; }
 aside h3 { margin-bottom: var(--s2); }
 .inline-form { display: flex; gap: var(--s2); align-items: flex-end; }
@@ -270,3 +272,82 @@ td .rate { margin-bottom: 2px; }
 .chart .stop { fill: var(--stop); }
 table { font-variant-numeric: tabular-nums; }
 .legend .faint { color: var(--muted); }
+
+/* ── a command or address to copy: one click selects all of it (CSP allows no script) ───────── */
+code.copy {
+  display: inline-block; user-select: all; -webkit-user-select: all;
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+  background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+  padding: 6px 10px; margin: 2px 0; overflow-wrap: anywhere; cursor: text; max-width: 100%;
+}
+code.copy:hover { border-color: var(--accent-line); }
+
+/* ── the verdict headline (home example, failure page): the chip and the measured title ─────── */
+.headline { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; margin: 0; }
+.headline > span { font-size: clamp(16px, 1.9vw, 19px); font-weight: 600; letter-spacing: -0.01em; }
+.basis { color: var(--muted); margin-top: var(--s2); font-size: 14px; max-width: 74ch; }
+/* breathing room where blocks met with no gap (failure verdict card) */
+.card.raised .reason + p { margin-top: var(--s2); }
+.card.raised .cite + .note { margin-top: var(--s3); }
+
+/* ── home: hero, the first example, the four counts ─────────────────────────────────────────── */
+.actions { display: flex; gap: var(--s3); flex-wrap: wrap; align-items: center; margin-top: var(--s4); }
+.first { display: grid; gap: var(--s5); grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: stretch; }
+.first .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: 1fr 1fr; }
+.example > * + * { margin-top: var(--s3); }
+.example .reason { font-size: 16px; }
+.after { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; margin-top: var(--s4); padding-top: var(--s3); border-top: 1px dashed var(--line); font-size: 14px; }
+.go { margin-left: auto; white-space: nowrap; font-weight: 500; }
+@media (max-width: 920px) { .first { grid-template-columns: minmax(0, 1fr); } .first .kpis { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); } .go { margin-left: 0; } }
+.steps { margin: var(--s3) 0 0; padding-left: 1.3em; display: grid; gap: var(--s3); font-size: 14px; }
+.steps li { padding-left: 4px; }
+/* the two bottom lists sit in a row of equal height, their card edges flush */
+.g2 > section { display: flex; flex-direction: column; }
+.g2 > section > .sub { min-height: 3.1em; }
+.g2 > section > .card { flex: 1 1 auto; }
+
+/* ── failure page: breadcrumb, what-to-do card, your-conclusion card ────────────────────────── */
+.crumbs { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; margin-bottom: var(--s5); }
+.crumbs .pager { margin-left: auto; }
+.pager a.next { color: var(--accent); font-weight: 500; }
+.todo > * + * { margin-top: var(--s3); }
+.todo h2 { font-size: 18px; }
+.todo .facts.fix { margin: var(--s3) 0 0; }
+code.t { display: inline-block; font-family: var(--mono); font-size: 12.5px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; margin: 2px 6px 2px 0; overflow-wrap: anywhere; }
+code.quote { display: block; font-family: var(--mono); font-size: 12px; background: var(--accent-soft); border-left: 3px solid var(--accent-line); border-radius: 0 4px 4px 0; padding: 6px 10px; overflow-wrap: anywhere; }
+.mark-card h3 { margin-bottom: var(--s2); }
+.mark-form { display: flex; gap: var(--s2); flex-wrap: wrap; margin-top: var(--s3); }
+.marked-line { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s2); }
+.tag.mark { display: inline-flex; align-items: center; gap: 4px; }
+.tag.mark .i { width: 12px; height: 12px; vertical-align: 0; }
+.tag.mark.flake { background: var(--ok-bg); color: var(--ok); }
+.tag.mark.real { background: var(--stop-bg); color: var(--stop); }
+
+/* ── notes: an informative variant (triage: live checks are off) ────────────────────────────── */
+.note.info { background: var(--accent-soft); color: var(--text); border-color: color-mix(in oklch, var(--accent) 22%, transparent); }
+.inline-do { margin: var(--s2) 0 0; padding-left: 1.2em; display: grid; gap: var(--s2); }
+
+/* ── 375px: the failures table stacks into labelled cards, so the verdict for each job shows with no sideways scroll; the nav fade is widened so hidden items read as cut off ── */
+@media (max-width: 640px) {
+  /* nav: a wider, firmer right fade that clearly cuts the last visible item, hinting Quality/Status are offscreen */
+  nav.main { -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 46px), transparent 100%); mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 46px), transparent 100%); }
+  nav.main a { padding-left: 8px; padding-right: 8px; }
+  /* the failures table becomes stacked rows: each row is a card headed by the job, with the verdict and outcome right under it */
+  .table-wrap { overflow-x: hidden; }
+  .table-wrap table, .table-wrap tbody { display: block; }
+  .table-wrap thead { display: none; }
+  .table-wrap tr { display: flex; flex-direction: column; padding: var(--s4); border-bottom: 1px solid var(--line); }
+  .table-wrap tr:last-child { border-bottom: 0; }
+  .table-wrap td { display: block; border-bottom: 0; padding: 0; margin: 0; white-space: normal; text-align: left; min-width: 0; overflow-wrap: anywhere; }
+  .table-wrap td.job { order: 1; font-size: 15px; }
+  .table-wrap td[data-label="Verdict"] { order: 2; }
+  .table-wrap td[data-label="What happened"] { order: 3; }
+  .table-wrap td[data-label="When (UTC)"] { order: 4; }
+  .table-wrap td[data-label="Why"] { order: 5; }
+  .table-wrap td[data-label="Verdict right?"] { order: 6; }
+  .table-wrap td[data-label="Re-run cost"] { order: 7; }
+  .table-wrap td[data-label]:not(.job)::before {
+    content: attr(data-label); display: block;
+    font-size: 11.5px; font-weight: 500; letter-spacing: .02em; color: var(--muted); margin-top: var(--s3);
+  }
+}

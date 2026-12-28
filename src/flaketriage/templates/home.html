@@ -1,45 +1,83 @@
 {% extends "base.html" %}
 {% block title %}Overview{% endblock %}
 {% block content %}
-<div class="head">
-  <div>
-    <div class="eyebrow">Holdout · failures from {{ report.holdout_from[:10] if report else '' }} on, held out</div>
-    <h1>Which failed jobs were worth a retry</h1>
-    <p class="lead">Failed jobs of OpenAEV's two main CI workflows, read by rules and, where they are unsure, by a model
-      that must quote the log. Scored against what happened when people re-ran the job.</p>
+{% if not has_rows %}
+<div class="card empty-page" data-state="empty">
+  <div class="empty">{{ m.icon('db') }}
+    <h1>No failures collected yet</h1>
+    <p class="more">This console shows the failed CI jobs that <code>flake-collect</code> has saved from a repository's GitHub Actions history.
+      {% if problem %}It found nothing it could read (the reason is above).{% else %}Nothing has been saved here so far.{% endif %}</p>
   </div>
-  <a class="btn primary" href="/triage">{{ m.icon('search') }}Triage a job</a>
+  <h3>What to do</h3>
+  <ol class="steps">
+    <li>Collect the history (it needs <code>GITHUB_TOKEN</code> with read access to Actions):
+      {{ m.copy('flake-collect --repo OWNER/REPO --days 45') }}</li>
+    <li>Restart this server. The failures, the verdicts and their track record appear here.</li>
+    <li>Or check one job from a terminal right now: {{ m.copy('flake-triage job https://github.com/OWNER/REPO/actions/runs/RUN/job/JOB') }}</li>
+  </ol>
+  <p class="center more"><a class="btn" href="/status">What this server has</a></p>
+</div>
+{% else %}
+<div class="head hero">
+  <div>
+    <div class="eyebrow">A look back at recorded data · {{ repo_short }}'s {{ 'public ' if own }}CI{% if check_span %} · {{ check_span }}{% endif %}</div>
+    <h1>Re-run a failed CI job, or fix the code?</h1>
+    <p class="lead">flake-triage reads the log of a failed job and answers that, with the log line it rests on.
+      <strong>This page is not a live feed.</strong> It shows how those answers held up on {{ s.failures | num }} failed jobs of the {{ repo_short }} project{% if own %} that the tool had never seen while its rules were written{% endif %}. Each of them was re-run by the project's engineers, so what really happened is known.</p>
+    <p class="actions">
+      <a class="btn primary" href="/triage">{{ m.icon('search') }}Check a failed job</a>
+      <a class="btn" href="/failures">Browse the {{ total_rows | num }} collected failures</a>
+    </p>
+  </div>
 </div>
 
-<div class="grid g4">
-  <div class="card kpi raised">
-    <div class="v accent num">{{ (s.blind_wasted_min - s.wasted_min) | num }}<small>min</small></div>
-    <div class="l">CI time not spent on retries that would fail again</div>
-    <div class="vs">of {{ s.blind_wasted_min | num }} min a "retry everything" policy spent ({{ (1 - s.wasted_min / s.blind_wasted_min) | pct(0) }} less)</div>
+<div class="first">
+  {% if example %}
+  <div class="card raised example">
+    <div class="eyebrow">One verdict, as an engineer sees it</div>
+    <p class="headline {{ example.final.decision }}">{{ m.decision(example.final.decision, big=true) }}<span>{{ example_h.title }}</span></p>
+    <p class="muted small"><a href="/failures/{{ example.f.job_id }}">{{ example.f.job }}</a> · {{ example.f.created_at | when }} UTC</p>
+    <p class="reason">{{ example.final.reason | truncate(220) }}</p>
+    {% set s0 = example.final.evidence[0] %}
+    <div class="cite"><a href="/failures/{{ example.f.job_id }}#L{{ s0.line }}">line {{ s0.line }} of the log</a><code>{{ s0.text | truncate(260) }}</code></div>
+    <p class="after"><span class="muted">What happened when it was re-run:</span> {{ m.outcome(example.f.label) }}
+      <a class="go" href="/failures/{{ example.f.job_id }}">Open this failure {{ m.icon('arrow') }}</a></p>
   </div>
-  <div class="card kpi">
-    <div class="v num">{{ s.skipped }}<small>of {{ s.persists }}</small></div>
-    <div class="l">retries that would fail again are skipped</div>
-    <div class="vs">{{ (s.skipped / s.persists) | pct }} of failures that persisted</div>
+  {% endif %}
+  {% if s.failures %}
+  <div class="grid kpis">
+    <div class="card kpi">
+      <div class="v num">{{ s.failures | num }}</div>
+      <div class="l">failed jobs with a known result</div>
+      <div class="vs">{{ s.persists | num }} failed again when re-run + {{ s.flakes | num }} passed on a re-run</div>
+    </div>
+    <div class="card kpi">
+      <div class="v num">{{ s.skipped }}<small>of {{ s.persists }}</small></div>
+      <div class="l">that failed again were told "do not retry" beforehand</div>
+      <div class="vs">{{ ratio(s.skipped, s.persists) | pct }}: those re-runs would have been skipped</div>
+    </div>
+    <div class="card kpi">
+      <div class="v num">{{ s.flakes_retried }}<small>of {{ s.flakes }}</small></div>
+      <div class="l">that passed on a re-run were still sent to a retry</div>
+      <div class="vs">{{ s.missed }} {{ 'was' if s.missed == 1 else 'were' }} wrongly told "do not retry"</div>
+    </div>
+    <div class="card kpi">
+      <div class="v accent num">{{ (s.blind_wasted_min - s.wasted_min) | num }}<small>min</small></div>
+      <div class="l">of CI time would not have gone into re-runs that failed again</div>
+      <div class="vs">of {{ s.blind_wasted_min | num }} min that re-running every failed job spent that way{% if s.blind_wasted_min %} ({{ ratio(s.blind_wasted_min - s.wasted_min, s.blind_wasted_min) | pct(0) }} less){% endif %}</div>
+    </div>
   </div>
-  <div class="card kpi">
-    <div class="v num">{{ s.flakes_retried }}<small>of {{ s.flakes }}</small></div>
-    <div class="l">flakes are still retried automatically</div>
-    <div class="vs">{{ s.missed }} flakes would need a manual re-run</div>
-  </div>
-  <div class="card kpi">
-    <div class="v num">{{ s.failures }}</div>
-    <div class="l">failures with a known outcome, in {{ s.runs }} runs</div>
-    <div class="vs">{{ s.model_answered }} decided by the model, the rest by rules</div>
-  </div>
+  {% else %}
+  <div class="card">{{ m.empty('No failed job in this period has a known result yet. A result is known once someone re-runs the job: it passes, or it fails again.', 'clock', '/failures', 'Browse the collected failures') }}</div>
+  {% endif %}
 </div>
 
 <section>
-  <h2>Minutes spent on retries that failed again, per day</h2>
-  <p class="sub">Grey: what retrying every failed job spent. Indigo: what is still spent when the triage decides.
-    Failures with a known outcome only; days before the dashed line are where the rules were written.</p>
+  <h2>Minutes spent on re-runs that failed again, per day</h2>
+  <p class="sub">Grey: what re-running every failed job spent. Indigo: what would still be spent when the tool decides.
+    Failed jobs with a known result only{% if chart.cut %}; the rules were written on the days before the dashed line and checked on the days after it{% endif %}.</p>
   <div class="card">
-    <svg class="chart" viewBox="0 0 {{ chart.w }} {{ chart.h }}" role="img" aria-label="Daily minutes spent on retries that failed again, blind retry against the triage">
+    <svg class="chart" viewBox="0 0 {{ chart.w }} {{ chart.h }}" role="img" aria-label="Daily minutes spent on re-runs that failed again: re-running everything against the tool's verdicts">
       {% for t in chart.ticks %}
       <line class="grid" x1="{{ chart.x0 }}" x2="{{ chart.x1 }}" y1="{{ t.y }}" y2="{{ t.y }}"/>
       <text x="{{ chart.x0 - 8 }}" y="{{ t.y + 4 }}" text-anchor="end">{{ t.v | num }}</text>
@@ -54,17 +92,17 @@
       <line class="axis" x1="{{ chart.x0 }}" x2="{{ chart.x1 }}" y1="{{ chart.base }}" y2="{{ chart.base }}"/>
       {% if chart.cut %}
       <line class="cut" x1="{{ chart.cut }}" x2="{{ chart.cut }}" y1="4" y2="{{ chart.base }}"/>
-      <text class="cut-l" x="{{ chart.cut + 6 }}" y="14">holdout</text>
+      <text class="cut-l" x="{{ chart.cut + 6 }}" y="14">checked from here</text>
       {% endif %}
     </svg>
-    <div class="legend"><span><i class="blind"></i>Retry everything</span><span><i class="tool"></i>With the triage</span><span class="faint">minutes per day</span></div>
+    <div class="legend"><span><i class="blind"></i>Re-run everything</span><span><i class="tool"></i>With the tool's verdicts</span><span class="faint">minutes per day</span></div>
   </div>
 </section>
 
 <div class="grid g2">
   <section>
-    <h2>Tests that keep flaking</h2>
-    <p class="sub">Failed, then passed on a re-run of the same commit. Each is a ready issue draft (never posted).</p>
+    <h2>Tests that keep passing on a re-run</h2>
+    <p class="sub">Failed, then passed on a re-run of the same commit, three times or more. Each has an issue draft (never posted).</p>
     <div class="card">
       {% if flaky %}
       <ul class="list">
@@ -73,29 +111,30 @@
         {% endfor %}
       </ul>
       <p class="small more"><a href="/tests">All flaky tests →</a></p>
-      {% else %}{{ m.empty('No test flaked three times or more.', 'check', '/tests?min_flakes=1', 'Show every flaky test') }}{% endif %}
+      {% else %}{{ m.empty('No test passed on a re-run three times or more.', 'check', '/tests?min_flakes=1', 'Show every test that did it once') }}{% endif %}
     </div>
   </section>
   <section>
     <h2>Latest "do not retry" with a named test</h2>
-    <p class="sub">What an engineer would see first: the test, and the line that says why.</p>
+    <p class="sub">The test to look at, and what happened when the job was re-run anyway.</p>
     <div class="card">
       {% if attention %}
       <ul class="list">
         {% for r in attention %}
         <li>
-          <span><a href="/failures/{{ r.f.job_id }}">{{ r.f.job }}</a><br><span class="t muted">{{ r.final.tests[0] | short_test }}</span></span>
+          <span><a href="/failures/{{ r.f.job_id }}?decision=no_retry">{{ r.f.job }}</a><br><span class="t muted">{{ r.final.tests[0] | short_test }}</span></span>
           <span>{{ m.outcome(r.f.label) }}</span>
         </li>
         {% endfor %}
       </ul>
-      {% else %}{{ m.empty('Nothing to look at.', 'check', '/failures', 'All failures') }}{% endif %}
+      {% else %}{{ m.empty('No "do not retry" names a test yet.', 'check', '/failures', 'All failures') }}{% endif %}
     </div>
   </section>
 </div>
 
 <section>
-  <h2>Before the holdout</h2>
-  <p class="sub">The dev period is small: GitHub keeps job logs for a limited time. {{ dev.failures }} failures, {{ dev.flakes_retried }} of {{ dev.flakes }} flakes retried, {{ dev.skipped }} of {{ dev.persists }} failed-again retries skipped. <a href="/quality">How each rule and the model did →</a></p>
+  <h2>Before the check period</h2>
+  <p class="sub">The earlier days are few: GitHub keeps job logs for a limited time. {{ plural(dev.failures, 'failed job') }} with a known result; {{ dev.flakes_retried }} of {{ dev.flakes }} that passed on a re-run were sent to a retry, {{ dev.skipped }} of {{ dev.persists }} that failed again were told "do not retry". <a href="/quality">How each rule and the model did →</a></p>
 </section>
+{% endif %}
 {% endblock %}
