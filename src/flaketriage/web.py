@@ -42,6 +42,23 @@ from flaketriage.paths import HOME
 
 HERE = Path(__file__).resolve().parent
 templates = Jinja2Templates(directory=str(HERE / "templates"))
+
+
+def _asset_version() -> str:
+    """Content hash of static CSS/JS → `?v=` on their links.
+
+    Keyed by file bytes, not the package version: the stylesheet URL changes
+    exactly when the CSS changes, so a returning visitor never keeps a stale
+    sheet, while the displayed product version stays its own separate thing."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for f in sorted((HERE / "static").rglob("*")):
+        if f.is_file() and f.suffix in (".css", ".js"):
+            h.update(f.read_bytes())
+    return h.hexdigest()[:12]
+
+
 CSRF_COOKIE = "ft_csrf"
 PAGE = 50
 RERUN_DAYS = 30  # GitHub re-runs a job only this long after the run first ran
@@ -100,6 +117,7 @@ def plural(n: int, one: str, many: str | None = None) -> str:
 
 templates.env.filters.update(minutes=minutes, num=num, pct=pct, when=when, when_short=when_short, short_test=short_test)
 templates.env.globals.update(
+    asset_v=_asset_version(),
     DECISION_LABEL=DECISION_LABEL,
     OUTCOME_LABEL=OUTCOME_LABEL,
     KIND_LABEL=KIND_LABEL,
@@ -310,6 +328,10 @@ def create_app(store: Store | None = None, marks: Marks | None = None) -> FastAP
                 "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'none'; "
                 "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
             )
+        # Static assets carry a content-hash `?v=`, so a one-year immutable cache
+        # is safe: when a file changes its URL changes, and the browser refetches.
+        if request.url.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return resp
 
     def page(request: Request, name: str, status: int = 200, **ctx: Any) -> HTMLResponse:
