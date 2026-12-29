@@ -218,7 +218,9 @@ def test_job_addresses_are_parsed_strictly() -> None:
 
 
 def test_a_person_can_mark_a_failure_see_it_in_the_list_and_undo_it(
-    cycle: dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+    cycle: dict[str, Any],  # noqa: F811
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """B2: the failure page lets a person record their own conclusion; it shows and it can be taken back."""
     monkeypatch.setenv("FLAKE_MARKS", str(tmp_path / "marks.json"))
